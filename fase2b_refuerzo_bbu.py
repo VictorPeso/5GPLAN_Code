@@ -18,6 +18,12 @@ que la media, este script:
      su alrededor que alcanzan. Se queda con lo que mas mejora.
   5) Se repite hasta f2_max_bbus_extra BBU nuevas.
 
+Ademas calcula el MULTIPLEXING GAIN (ganancia por compartir BBU) de cada etapa, con los perfiles de 24 h:
+  capacidad sin pooling = suma del pico diario de cada RRH (cada RRH con su BBU propia)
+  capacidad con pooling = suma del pico diario de cada pool (cada pool dimensionado para su conjunto)
+  multiplexing gain     = sin pooling / con pooling   (>1: los picos no coinciden y se ahorra capacidad)
+Es solo una metrica: no cambia la asignacion de RRH.
+
 Uso: python fase2b_refuerzo_bbu.py   (parametros f2_* en config.py, cambiables con --nombre=valor)
 """
 import numpy as np
@@ -299,29 +305,59 @@ def fig_5c(todos):
     f2.guardar(fig, "fase2_fig5c_refuerzo_pasos.png")
 
 
+# ---------------- Multiplexing gain ----------------
+def perfil_24h(tipos, perfiles, factor):
+    """Carga (MBph) de cada RRH a cada hora 0..23: matriz (n_RRH, 24)."""
+    return np.column_stack([f2.carga_rrh(tipos, h, perfiles, factor) for h in range(24)])
+
+
+def multiplexing(asig, L, k):
+    """Multiplexing gain de un reparto RRH -> pool, con el perfil de 24 h de cada RRH (matriz L).
+
+    Por pool:   suma_picos = suma de los picos diarios de sus RRH;  pico_pool = pico diario de la suma de sus RRH;
+                mux_gain = suma_picos / pico_pool.
+    Global:     cap_sin_pooling = suma de todos los picos de RRH;  cap_con_pooling = suma de los picos de pool.
+    """
+    ok = asig >= 0
+    perfil_pool = np.zeros((k, L.shape[1]))
+    np.add.at(perfil_pool, asig[ok], L[ok])
+    suma_picos = np.bincount(asig[ok], weights=L[ok].max(axis=1), minlength=k)
+    pico_pool = perfil_pool.max(axis=1)
+    mux = np.divide(suma_picos, pico_pool, out=np.ones(k), where=pico_pool > 0)
+    return dict(perfil_pool=perfil_pool, suma_picos=suma_picos, pico_pool=pico_pool, mux_pool=mux,
+                hora_pico=perfil_pool.argmax(axis=1), cap_sin=suma_picos.sum(), cap_con=pico_pool.sum(),
+                mux_global=suma_picos.sum() / pico_pool.sum())
+
+
 # ---------------- Resumen final antes / despues ----------------
-def estado(D, asig, carga):
+def estado(D, asig, carga, L=None):
     """Metricas de un reparto RRH -> pool: pools, desequilibrio, carga maxima, distancia y retardo (RTT)."""
     k = D.shape[1]
     lp = f2.carga_por_pool(asig, carga, k)
     ok = asig >= 0
     dist = D[np.arange(len(asig))[ok], asig[ok]]
     rtt = 2 * US * dist
-    return dict(pools=k, cv_carga=lp.std() / lp.mean(), carga_max_mbph=lp.max(), carga_media_mbph=lp.mean(),
+    mux = {}
+    if L is not None:
+        m = multiplexing(asig, L, k)
+        mux = dict(cap_sin_pooling_mbph=m["cap_sin"], cap_con_pooling_mbph=m["cap_con"], mux_gain=m["mux_global"],
+                   ahorro_capacidad_pct=100 * (1 - m["cap_con"] / m["cap_sin"]),
+                   horas_pico_distintas=len(set(m["hora_pico"][m["pico_pool"] > 0].tolist())))
+    return dict(pools=k, **mux, cv_carga=lp.std() / lp.mean(), carga_max_mbph=lp.max(), carga_media_mbph=lp.mean(),
                 max_sobre_media=lp.max() / lp.mean(), dist_media_km=dist.mean(), dist_max_km=dist.max(),
                 retardo_medio_us=rtt.mean(), retardo_max_us=rtt.max(),
                 pct_rrh_mitad_retardo=100 * (rtt <= RT / 2).mean(), pct_rrh_en_retardo=100 * (rtt <= RT + 1e-9).mean(),
                 rrh_servidas=int(ok.sum()))
 
 
-def tabla_resumen(todos, resultados, cargas):
+def tabla_resumen(todos, resultados, cargas, L):
     filas = []
     for caso, ref in todos.items():
         res, carga = resultados[caso], cargas[caso]
-        etapas = [("1 Distance only", estado(res["D"], res["asig_dist"], carga)),
-                  ("2 Traffic balancing", estado(res["D"], res["asig_carga"], carga)),
-                  ("3 Rebalancing (existing BBUs)", estado(ref["est0"]["D"], ref["est0"]["asig"], carga)),
-                  ("4 Rebalancing + new BBUs", estado(ref["est"]["D"], ref["est"]["asig"], carga))]
+        etapas = [("1 Distance only", estado(res["D"], res["asig_dist"], carga, L)),
+                  ("2 Traffic balancing", estado(res["D"], res["asig_carga"], carga, L)),
+                  ("3 Rebalancing (existing BBUs)", estado(ref["est0"]["D"], ref["est0"]["asig"], carga, L)),
+                  ("4 Rebalancing + new BBUs", estado(ref["est"]["D"], ref["est"]["asig"], carga, L))]
         base = etapas[1][1]
         for nombre, e in etapas:
             filas.append(dict(caso=caso, etapa=nombre, bbu_nuevas=ref["n_nuevos"] if nombre.startswith("4") else 0, **e,
@@ -353,6 +389,62 @@ def fig_5d(T):
     f2.guardar(fig, "fase2_fig5d_refuerzo_comparativa.png")
 
 
+def fig_5e(T, M, ref, res, L):
+    """Multiplexing gain: (a) global por etapa y caso, (b) por pool en la configuracion final del caso principal,
+    (c) ejemplo: el pool con mas ganancia, su curva de 24 h frente a la suma de los picos de sus RRH."""
+    casos = list(dict.fromkeys(T.caso))
+    etapas = list(dict.fromkeys(T.etapa))
+    fig, axs = plt.subplots(1, 3, figsize=(19, 4.8), gridspec_kw=dict(width_ratios=[1.1, 1.3, 1.1]))
+    w = 0.8 / len(etapas)
+    for i, et in enumerate(etapas):
+        v = [T[(T.caso == c) & (T.etapa == et)].mux_gain.iloc[0] for c in casos]
+        b = axs[0].bar(np.arange(len(casos)) + (i - (len(etapas) - 1) / 2) * w, v, w, label=et[2:])
+        axs[0].bar_label(b, fmt="%.2f", fontsize=7)
+    axs[0].set_xticks(np.arange(len(casos)))
+    axs[0].set_xticklabels(casos)
+    axs[0].axhline(1, color="k", lw=1, ls="--")
+    axs[0].set_ylabel("Multiplexing gain (sum of RRH peaks / sum of pool peaks)")
+    axs[0].set_title("(a) Whole network, by stage", fontsize=10)
+    axs[0].set_ylim(1.0, axs[0].get_ylim()[1] * 1.02)
+    axs[0].legend(fontsize=7, loc="upper right")
+    axs[0].grid(axis="y", alpha=.3)
+    axs[0].set_axisbelow(True)
+
+    final = M[(M.caso == f2.CASO_PRINCIPAL) & (M.etapa == etapas[-1])].reset_index(drop=True)
+    x = np.arange(len(final))
+    cols = ["#2ca02c" if str(p).startswith("N") else "#1f77b4" for p in final.pool]
+    axs[1].bar(x, final.mux_gain, color=cols, edgecolor="white", linewidth=.4)
+    axs[1].set_xticks(x)
+    axs[1].set_xticklabels(final.pool, fontsize=8)
+    axs[1].axhline(1, color="k", lw=1, ls="--")
+    glob = T[(T.caso == f2.CASO_PRINCIPAL) & (T.etapa == etapas[-1])].mux_gain.iloc[0]
+    axs[1].axhline(glob, color="#d62728", lw=1.2, label=f"Network total {glob:.2f}")
+    axs[1].set_xlabel("BBU pool identifier (green = new BBU)")
+    axs[1].set_ylabel("Multiplexing gain of the pool")
+    axs[1].set_title(f"(b) Per pool, case '{f2.CASO_PRINCIPAL}', final configuration", fontsize=10)
+    axs[1].set_ylim(1.0, final.mux_gain.max() * 1.08)
+    axs[1].legend(fontsize=8)
+    axs[1].grid(axis="y", alpha=.3)
+    axs[1].set_axisbelow(True)
+
+    j = int(final.mux_gain.idxmax())
+    asig = ref["est"]["asig"]
+    miembros = np.where(asig == j)[0]
+    curva = L[miembros].sum(axis=0)
+    h = np.arange(24)
+    axs[2].plot(h, curva, lw=2.2, color="#1f77b4", label=f"Pool {final.pool[j]} load (sum of its {len(miembros)} RRH)")
+    axs[2].axhline(curva.max(), color="#1f77b4", ls=":", lw=1.5, label=f"Peak of the pool load (with pooling): {curva.max():,.0f}")
+    axs[2].axhline(final.suma_picos_rrh_mbph[j], color="#d62728", ls="--", lw=1.5,
+                   label=f"Sum of the RRH peaks (no pooling): {final.suma_picos_rrh_mbph[j]:,.0f}")
+    axs[2].set_ylim(0, final.suma_picos_rrh_mbph[j] * 1.15)
+    axs[2].set_xlabel("Hour of the day")
+    axs[2].set_ylabel("Load (MBph)")
+    axs[2].set_title(f"(c) Example: pool with the highest gain ({final.mux_gain[j]:.2f})", fontsize=10)
+    axs[2].legend(fontsize=8, loc="lower center")
+    axs[2].grid(alpha=.3)
+    f2.guardar(fig, "fase2_fig5e_multiplexing_gain.png")
+
+
 # ---------------- Programa principal ----------------
 def main():
     r, P, P_real, idx_cand = f2.construir_escenario()
@@ -363,17 +455,29 @@ def main():
     if cfg.f2_variabilidad_carga > 0:
         factor = np.random.default_rng(f1.SEMILLA_TRAFICO + 1).lognormal(0, cfg.f2_variabilidad_carga, len(r))
     tipos = r.traffic_type.to_numpy()
+    L = perfil_24h(tipos, perfiles, factor)                 # perfil de 24 h de cada RRH (para el multiplexing gain)
     totales = [f2.carga_rrh(tipos, h, perfiles, factor).sum() for h in range(24)]
     hora = int(np.argmax(totales)) if cfg.f2_hora == "auto" else int(cfg.f2_hora)
     D_full = f1.distancias(P, P[:len(P_real)])             # distancias a todos los sitios de RRH real
     print(f"Hora {f2.hora_txt(hora)} | retardo RT max {RT:.0f} us | umbral sobrecarga {UMBRAL:.0%} | "
           f"max BBU extra {MAX_EXTRA} | mejora minima {MEJORA_MIN:.0%} | candidatos {MAX_CAND}")
-    todos, filas_pools, resultados, cargas = {}, [], {}, {}
+    todos, filas_pools, resultados, cargas, filas_mux = {}, [], {}, {}, []
     for caso in cfg.f2_pools:
         res = f2.ejecutar_caso(cfg.f2_pools[caso], esc, perfiles, factor, hora)
         ref = reforzar(caso, res, D_full, res["carga"], P, r)
         todos[caso] = ref
         resultados[caso], cargas[caso] = res, res["carga"]
+        etapas_mux = [("1 Distance only", res["D"], res["asig_dist"], [str(i) for i in res["ids"]]),
+                      ("2 Traffic balancing", res["D"], res["asig_carga"], [str(i) for i in res["ids"]]),
+                      ("3 Rebalancing (existing BBUs)", ref["est0"]["D"], ref["est0"]["asig"], [str(i) for i in res["ids"]]),
+                      ("4 Rebalancing + new BBUs", ref["est"]["D"], ref["est"]["asig"], ref["etiquetas"])]
+        for et, D_e, asig_e, nombres in etapas_mux:
+            m = multiplexing(asig_e, L, D_e.shape[1])
+            cuenta = np.bincount(asig_e[asig_e >= 0], minlength=D_e.shape[1])
+            for j, nom in enumerate(nombres):
+                filas_mux.append(dict(caso=caso, etapa=et, pool=nom, rrh=int(cuenta[j]), suma_picos_rrh_mbph=m["suma_picos"][j],
+                                      pico_pool_mbph=m["pico_pool"][j], hora_pico_pool=f2.hora_txt(int(m["hora_pico"][j])),
+                                      mux_gain=m["mux_pool"][j]))
         for j, c in enumerate(ref["idx"]):
             filas_pools.append(dict(caso=caso, pool=ref["etiquetas"][j], rrh_id=int(r.rrh_id[c]), lat=r.lat[c], lon=r.lon[c],
                                     nuevo=ref["etiquetas"][j].startswith("N"), carga_mbph=ref["est"]["lp"][j],
@@ -386,9 +490,12 @@ def main():
     fig_5a(res_p, ref_p, carga_p)
     fig_5b(res_p, ref_p, r)
     fig_5c(todos)
-    resumen_t = tabla_resumen(todos, resultados, cargas)
+    resumen_t = tabla_resumen(todos, resultados, cargas, L)
     resumen_t.to_csv("fase2_refuerzo_resumen.csv", index=False)
     fig_5d(resumen_t)
+    mux_t = pd.DataFrame(filas_mux)
+    mux_t.to_csv("fase2_multiplexing_pools.csv", index=False)
+    fig_5e(resumen_t, mux_t, todos[f2.CASO_PRINCIPAL], resultados[f2.CASO_PRINCIPAL], L)
     a = pd.DataFrame({"rrh_id": r.rrh_id, "traffic_type": r.traffic_type, "carga_mbph": carga_p,
                       "pool_final": [ref_p["etiquetas"][j] if j >= 0 else "none" for j in ref_p["est"]["asig"]]})
     a.to_csv("fase2_refuerzo_asignacion.csv", index=False)
@@ -401,7 +508,8 @@ def main():
         print(f"  [{p.caso} paso {p.paso}] {p.accion} -> {p.decision}: {p.detalle}")
     print("\nRESUMEN FINAL (antes / despues del refuerzo)")
     cols = ["caso", "etapa", "bbu_nuevas", "pools", "cv_carga", "max_sobre_media", "carga_max_mbph", "dist_media_km",
-            "retardo_medio_us", "retardo_max_us", "pct_rrh_mitad_retardo", "mejora_cv_por_bbu_nueva"]
+            "retardo_medio_us", "retardo_max_us", "pct_rrh_mitad_retardo", "mejora_cv_por_bbu_nueva",
+            "cap_sin_pooling_mbph", "cap_con_pooling_mbph", "mux_gain", "ahorro_capacidad_pct"]
     print(resumen_t[cols].round(3).to_string(index=False))
     print(f"\nFiguras guardadas en: {f1.DIR_FIGURAS}")
 

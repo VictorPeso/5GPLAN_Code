@@ -1,6 +1,6 @@
 """
 fase2d_datos_reales.py
-Multiplexing gain con trafico REAL por celda (Telecom Italia Big Data Challenge, Milan, nov-dic 2013),
+Multiplexing gain con trafico REAL por celda (Telecom Italia Big Data Challenge, Trentino, nov-dic 2013),
 comparado con los perfiles medios de la tesis que usa el resto del proyecto.
 
 Idea: con los perfiles de la tesis todas las RRH de un tipo tienen exactamente la misma curva de 24 h, y el
@@ -74,7 +74,7 @@ def _layout(muestra):
 
 def curvas_por_celda(carpeta):
     """Matriz (celdas, 24) con la actividad media por hora local (dias laborables) y la lista de ids de celda."""
-    archivos = sorted(p for p in Path(carpeta).glob("*") if p.suffix.lower() in (".txt", ".tsv", ".csv"))
+    archivos = sorted(p for p in Path(carpeta).glob("*") if p.suffix.lower() in (".txt", ".tsv", ".csv", ".tab"))
     if not archivos:
         raise SystemExit(f"No hay ficheros en '{carpeta}'. Descarga los ficheros diarios del dataset de Telecom Italia "
                          f"(ver el encabezado de este script) y dejalos en esa carpeta.")
@@ -83,7 +83,9 @@ def curvas_por_celda(carpeta):
     print(f"Datos: {len(archivos)} ficheros en '{carpeta}'; columna de Internet = {icol} (0 = primera)")
     trozos = []
     for f in archivos:
-        d = pd.read_csv(f, sep="\t", header=None, usecols=[0, 1, icol], names=["celda", "ms", "internet"], dtype={"celda": "int32"})
+        d = pd.read_csv(f, sep="\t", header=None, usecols=[0, 1, icol], names=["celda", "ms", "internet"], dtype=str, low_memory=False)
+        d = d.apply(pd.to_numeric, errors="coerce").dropna(subset=["celda", "ms"])      # ignora una fila de cabecera si la hay
+        d["celda"] = d["celda"].astype("int32")
         d["internet"] = d["internet"].fillna(0.0)
         t = pd.to_datetime(d["ms"], unit="ms", utc=True).dt.tz_convert(ZONA)
         d["fecha"], d["hora"], d["dia_semana"] = t.dt.date, t.dt.hour.astype("int8"), t.dt.dayofweek.astype("int8")
@@ -123,7 +125,7 @@ def fig_7a(perfiles, C):
     for i in np.random.default_rng(3).choice(len(C), n, replace=False):
         axs[1].plot(h, C[i], lw=.8, alpha=.45, color="#7f7f7f")
     axs[1].plot(h, C.mean(axis=0), lw=2.6, color="#d62728", label="Mean of all RRH")
-    axs[1].set_title(f"(b) Real cells (Telecom Italia, Milan): each RRH has its own curve ({n} shown)", fontsize=10)
+    axs[1].set_title(f"(b) Real cells (Telecom Italia, Trentino): each RRH has its own curve ({n} shown)", fontsize=10)
     for ax in axs:
         ax.set_xlabel("Hour of the day")
         ax.set_ylim(bottom=0)

@@ -1,0 +1,49 @@
+@startuml week4_multiplexing_vertical
+skinparam shadowing false
+skinparam defaultTextAlignment center
+skinparam roundCorner 18
+skinparam ArrowColor #555555
+skinparam ArrowThickness 2
+skinparam ArrowFontSize 12
+skinparam DefaultFontSize 13
+skinparam TitleFontSize 18
+skinparam TitleFontStyle bold
+skinparam BackgroundColor #FFFFFF
+skinparam nodesep 35
+skinparam ranksep 45
+skinparam rectangle {
+  BorderColor #3C3C3C
+  BorderThickness 1.5
+}
+skinparam database {
+  BorderColor #3C3C3C
+}
+skinparam cloud {
+  BorderColor #3C3C3C
+}
+skinparam hexagon {
+  BorderColor #3C3C3C
+}
+title Week 4 - Multiplexing gain of the BBU pools
+
+database "**Inputs**\n964 RRHs, final pools (12 / 16 / 19)\n24 h traffic curve per RRH:\nthesis profiles or real cells" as I #DCEBFA
+hexagon "**Hard constraint**\nround trip <= 60 us\n(RRH-BBU <= 6 km)" as H #FFF3B0
+rectangle "**1. Assign RRHs to pools**\ndistance only / load balancing (15:00)\ndaily-peak balancing / min. capacity" as A #E3F2E1
+rectangle "**2. Pool curves**\nsum of the 24 h curves\nof the RRHs of each pool" as B #E3F2E1
+rectangle "**3. Capacities**\nwithout pooling = sum of RRH peaks\nwith pooling = sum of pool peaks" as C #E3F2E1
+rectangle "**4. Multiplexing gain**\nG = without pooling / with pooling\nsaving = 1 - 1/G" as D #E3F2E1
+hexagon "**Upper bound**\nG <= sum of RRH peaks\n/ network peak" as U #FFF3B0
+cloud "**Results**\ngain G and capacity saving\nper assignment and pool set\nimbalance and distance" as R #E6D9F2
+
+I -down-> H
+H -down-> A
+A -down-> B
+B -down-> C
+C -down-> D
+D -down-> R
+U -right-> D : G never exceeds it
+
+legend bottom
+  <back:#DCEBFA>   </back> input / data     <back:#E3F2E1>   </back> processing step     <back:#FFF3B0>   </back> constraint / bound     <back:#E6D9F2>   </back> result
+endlegend
+@enduml
